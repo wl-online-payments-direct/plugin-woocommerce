@@ -25,7 +25,20 @@ class WebhookEventFactory
      */
     public function fromRequest(string $body, array $headers) : WebhooksEvent
     {
-        $secretKeyStore = new InMemorySecretKeyStore([$this->webhookId => $this->webhookSecretKey]);
+        /*
+         * Without both credentials there is nothing to verify the request against:
+         * an empty secret would make the HMAC computable by anyone (empty key), so
+         * such requests are rejected before any signature check takes place.
+         */
+        if (\trim($this->webhookId) === '' || \trim($this->webhookSecretKey) === '') {
+            throw new SignatureValidationException('Webhook ID or webhook secret key is not configured, the webhook request was rejected.');
+        }
+        /*
+         * storeSecretKey() validates its input (unlike the constructor of
+         * InMemorySecretKeyStore), so empty credentials can never end up in the store.
+         */
+        $secretKeyStore = new InMemorySecretKeyStore();
+        $secretKeyStore->storeSecretKey($this->webhookId, $this->webhookSecretKey);
         $helper = new WebhooksHelper($secretKeyStore);
         $headersWithoutArrays = [];
         foreach ($headers as $key => $value) {

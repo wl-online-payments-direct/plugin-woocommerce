@@ -59,7 +59,11 @@ class WlopWcOrder
         $this->order->save();
         \do_action('wlop.transaction_id_changed', ['id' => $value, 'wcOrderId' => $this->order->get_id()]);
     }
-    private static function basePaymentId(string $id) : string
+    /**
+     * Returns the ID of the payment itself for an ID of any of its operations
+     * (e.g. a capture), the form the payment details API endpoint expects.
+     */
+    public static function basePaymentId(string $id) : string
     {
         if ($id === '') {
             return $id;

@@ -28,10 +28,16 @@ class WebhookReceivedHandler implements WebhookHandlerInterface
     public function handle(WebhooksEvent $webhook, WlopWcOrder $wlopWcOrder) : void
     {
         $transactionId = WebhookHelper::transactionId($webhook);
+        $candidateTransactionId = null;
         if (!\is_null($transactionId) && $this->shouldSetTransactionId($transactionId, $webhook, $wlopWcOrder)) {
-            $wlopWcOrder->setTransactionId($transactionId);
+            $candidateTransactionId = $transactionId;
         }
-        $this->orderUpdater->update($wlopWcOrder);
+        /*
+         * The webhook's payment is not stored as the order's transaction ID here:
+         * the updater does that only after the API has confirmed that the payment
+         * belongs to this order, and throws otherwise.
+         */
+        $this->orderUpdater->update($wlopWcOrder, 0.0, $candidateTransactionId);
     }
     /**
      * Whether this webhook's payment id should become the order's transaction id.

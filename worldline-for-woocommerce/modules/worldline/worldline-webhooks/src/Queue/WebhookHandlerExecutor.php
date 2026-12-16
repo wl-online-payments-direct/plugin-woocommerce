@@ -6,6 +6,7 @@ namespace Worldline\Vendor\Worldline\WorldlineForWoocommerce\Webhooks\Queue;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\Webhooks\Handler\WebhookHandlerInterface;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\Webhooks\Helper\WebhookHelper;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\Api\WlopWcOrderFactory;
+use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\GatewayIds;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\OrderMetaKeys;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\WlopWcOrder;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\Utils\LockerFactoryInterface;
@@ -58,10 +59,19 @@ class WebhookHandlerExecutor implements WebhookHandlerExecutorInterface
     {
         $wlopWcOrderFactory = new WlopWcOrderFactory();
         $wlopWcOrder = $wlopWcOrderFactory->create($webhook);
+        $eventData = ['id' => $webhook->id, 'type' => $webhook->type, 'ref' => $ref, 'object' => $webhook];
+        /*
+         * The merchant reference only says which order the webhook is about. An order
+         * that was not placed with one of our gateways has no Worldline payment, so
+         * nothing a webhook says may change it.
+         */
+        if (!\in_array($wlopWcOrder->order()->get_payment_method(), GatewayIds::ALL, \true)) {
+            \do_action('wlop.webhook_order_not_worldline', \array_merge($eventData, ['paymentMethod' => $wlopWcOrder->order()->get_payment_method()]));
+            return;
+        }
         if ($this->webhookProcessed($wlopWcOrder, $webhook)) {
             return;
         }
-        $eventData = ['id' => $webhook->id, 'type' => $webhook->type, 'ref' => $ref, 'object' => $webhook];
         \do_action('wlop.webhook_handling_start', $eventData);
         foreach ($this->handlers as $handler) {
             if (!$handler->accepts($webhook)) {
@@ -76,6 +86,15 @@ class WebhookHandlerExecutor implements WebhookHandlerExecutorInterface
                 $handler->handle($webhook, $wlopWcOrder);
             } catch (\Throwable $exception) {
                 \do_action('wlop.webhook_handler_error', ['exception' => $exception]);
+                /*
+                 * Fail closed: the handlers after this one must not act on a webhook
+                 * whose earlier processing (e.g. the sync with the API) failed, and the
+                 * webhook is not marked as processed, so it is applied in full if it is
+                 * delivered again. Stopping here also keeps the handlers that are not
+                 * idempotent (refunds) from running twice on such a redelivery.
+                 */
+                \do_action('wlop.webhook_handling_aborted', $handlerEventData);
+                return;
             }
             \do_action('wlop.webhook_handled', $handlerEventData);
         }

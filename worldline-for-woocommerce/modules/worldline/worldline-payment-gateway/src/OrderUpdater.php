@@ -134,11 +134,15 @@ class OrderUpdater
     /**
      * Retrieves and saves the current status from the API,
      * updates WC status/notes if needed.
+     *
+     * When $candidateTransactionId is given (e.g. the payment a webhook refers
+     * to), that payment is retrieved instead of the stored one, and it becomes
+     * the order's transaction ID only once the API confirms it belongs to the order.
      */
-    public function update(WlopWcOrder $wlopWcOrder, float $waitSeconds = 0.0) : bool
+    public function update(WlopWcOrder $wlopWcOrder, float $waitSeconds = 0.0, ?string $candidateTransactionId = null) : bool
     {
-        return $this->lockOrder($wlopWcOrder, function () use($wlopWcOrder) : void {
-            $paymentDetails = $this->refreshWlopData($wlopWcOrder);
+        return $this->lockOrder($wlopWcOrder, function () use($wlopWcOrder, $candidateTransactionId) : void {
+            $paymentDetails = $this->refreshWlopData($wlopWcOrder, $candidateTransactionId);
             if ($paymentDetails) {
                 $this->addSurchargeIfPossible($wlopWcOrder, $paymentDetails->getPaymentOutput());
                 $this->adjustWcStatus($wlopWcOrder, $paymentDetails->getPaymentOutput());
@@ -363,31 +367,51 @@ class OrderUpdater
     }
     /**
      * @param WlopWcOrder $wlopWcOrder
+     * @param string|null $candidateTransactionId A payment to use instead of the stored one,
+     *                                            stored only if it belongs to the order.
      * @return PaymentDetailsResponse|PaymentResponse|null
      * @throws Exception
      * phpcs:disable Worldline.CodeQuality.ReturnTypeDeclaration.NoReturnType
      */
-    protected function refreshWlopData(WlopWcOrder $wlopWcOrder)
+    protected function refreshWlopData(WlopWcOrder $wlopWcOrder, ?string $candidateTransactionId = null)
     {
-        $transactionId = $wlopWcOrder->transactionId();
+        $transactionId = $candidateTransactionId !== null && $candidateTransactionId !== '' ? WlopWcOrder::basePaymentId($candidateTransactionId) : $wlopWcOrder->transactionId();
         // phpcs:disable Worldline.CodeQuality.NoElse.ElseFound
         if ($transactionId) {
             $paymentDetails = $this->apiClient->payments()->getPaymentDetails($transactionId);
         } else {
             $paymentDetails = $this->paymentDetailsFromHostedCheckout($wlopWcOrder);
-            if ($paymentDetails) {
-                $transactionId = $paymentDetails->getId();
-                $wlopWcOrder->setTransactionId($transactionId);
-            }
+            $transactionId = $paymentDetails ? (string) $paymentDetails->getId() : '';
         }
         if (!$paymentDetails) {
             return null;
         }
+        /*
+         * Nothing of a payment of another order may be applied to this one: not its
+         * status, and not its ID as this order's transaction ID.
+         */
+        $this->assertPaymentBelongsToOrder($wlopWcOrder, $paymentDetails->getPaymentOutput(), $transactionId);
+        // A no-op when it is the stored transaction ID already.
+        $wlopWcOrder->setTransactionId($transactionId);
         $statusOutput = $paymentDetails->getStatusOutput();
         if ($statusOutput) {
             $this->updateStatusMeta($wlopWcOrder, $statusOutput);
         }
         return $paymentDetails;
+    }
+    /**
+     * The merchant reference of every payment the plugin creates is the WC order ID.
+     *
+     * @throws Exception
+     */
+    protected function assertPaymentBelongsToOrder(WlopWcOrder $wlopWcOrder, ?PaymentOutput $paymentOutput, string $paymentId) : void
+    {
+        $references = $paymentOutput ? $paymentOutput->getReferences() : null;
+        $merchantReference = $references ? (string) $references->getMerchantReference() : '';
+        $orderId = (string) $wlopWcOrder->order()->get_id();
+        if ($merchantReference !== $orderId) {
+            throw new Exception(\sprintf("Payment %s belongs to merchant reference '%s', not to WC order %s, order not updated.", $paymentId, $merchantReference, $orderId));
+        }
     }
     /**
      * @throws Exception
