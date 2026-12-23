@@ -8,6 +8,8 @@ use Worldline\Vendor\Worldline\WorldlineForWoocommerce\Utils\LockerFactoryInterf
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\Utils\LockerInterface;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\Fee\FeeFactory;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\Helper\MoneyAmountConverter;
+use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\Payment\PaymentSettlement;
+use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\Payment\PaymentSettlementValidator;
 use Worldline\Vendor\OnlinePayments\Sdk\Domain\PaymentDetailsResponse;
 use Worldline\Vendor\OnlinePayments\Sdk\Domain\PaymentOutput;
 use Worldline\Vendor\OnlinePayments\Sdk\Domain\PaymentResponse;
@@ -60,12 +62,14 @@ class OrderUpdater
     protected LockerFactoryInterface $lockerFactory;
     protected MoneyAmountConverter $moneyAmountConverter;
     private FeeFactory $feeFactory;
-    public function __construct(MerchantClientInterface $apiClient, LockerFactoryInterface $lockerFactory, MoneyAmountConverter $moneyAmountConverter, FeeFactory $feeFactory)
+    private PaymentSettlementValidator $settlementValidator;
+    public function __construct(MerchantClientInterface $apiClient, LockerFactoryInterface $lockerFactory, MoneyAmountConverter $moneyAmountConverter, FeeFactory $feeFactory, PaymentSettlementValidator $settlementValidator)
     {
         $this->apiClient = $apiClient;
         $this->lockerFactory = $lockerFactory;
         $this->moneyAmountConverter = $moneyAmountConverter;
         $this->feeFactory = $feeFactory;
+        $this->settlementValidator = $settlementValidator;
     }
     /**
      * Runs the callback while holding this order's lock.
@@ -145,7 +149,7 @@ class OrderUpdater
             $paymentDetails = $this->refreshWlopData($wlopWcOrder, $candidateTransactionId);
             if ($paymentDetails) {
                 $this->addSurchargeIfPossible($wlopWcOrder, $paymentDetails->getPaymentOutput());
-                $this->adjustWcStatus($wlopWcOrder, $paymentDetails->getPaymentOutput());
+                $this->adjustWcStatus($wlopWcOrder, $paymentDetails);
                 $this->checkExemptionInfo($wlopWcOrder, $paymentDetails->getPaymentOutput(), $paymentDetails->getStatusOutput());
                 $this->updateOrderDetailsMeta($wlopWcOrder, $paymentDetails);
                 $this->rebuildPaymentsFromOperations($wlopWcOrder, $paymentDetails);
@@ -162,7 +166,7 @@ class OrderUpdater
         return $this->lockOrder($wlopWcOrder, function () use($wlopWcOrder, $paymentResponse) : void {
             $this->updateStatusMeta($wlopWcOrder, $paymentResponse->getStatusOutput());
             $this->addSurchargeIfPossible($wlopWcOrder, $paymentResponse->getPaymentOutput());
-            $this->adjustWcStatus($wlopWcOrder, $paymentResponse->getPaymentOutput());
+            $this->adjustWcStatus($wlopWcOrder, $paymentResponse);
             $this->checkExemptionInfo($wlopWcOrder, $paymentResponse->getPaymentOutput(), $paymentResponse->getStatusOutput());
             $this->updateOrderDetailsMeta($wlopWcOrder, $paymentResponse);
             $this->rebuildPaymentsFromOperations($wlopWcOrder, $paymentResponse);
@@ -613,8 +617,14 @@ class OrderUpdater
         $statusCode = $statusOutput->getStatusCode();
         $wlopWcOrder->order()->update_meta_data(OrderMetaKeys::TRANSACTION_STATUS_CODE, (string) $statusCode);
     }
-    protected function adjustWcStatus(WlopWcOrder $wlopWcOrder, PaymentOutput $paymentOutput) : void
+    /**
+     * @param PaymentDetailsResponse|PaymentResponse $paymentResponse
+     *
+     * @throws Exception When the payment details needed for the settlement check cannot be retrieved.
+     */
+    protected function adjustWcStatus(WlopWcOrder $wlopWcOrder, $paymentResponse) : void
     {
+        $paymentOutput = $paymentResponse->getPaymentOutput();
         $currentStatus = $wlopWcOrder->order()->get_status();
         // update only between early statuses,
         // do not update after manually set (cancelled, completed, ...) or refunded
@@ -625,8 +635,98 @@ class OrderUpdater
         if ($newStatus === null || $currentStatus === $newStatus) {
             return;
         }
+        if ($newStatus === 'processing') {
+            $this->moveToProcessingIfSettled($wlopWcOrder, $paymentResponse);
+            return;
+        }
         $wlopWcOrder->order()->set_status($newStatus);
         $this->addStatusChangeNote($wlopWcOrder);
+        $this->announceStatusChange($wlopWcOrder, $paymentOutput);
+    }
+    /**
+     * WooCommerce treats processing as paid: stock, e-mails and fulfilment react to
+     * it. So the order only gets there once the payment covers the order as it is
+     * now - this runs under the order lock, after the order was re-read - and every
+     * path that syncs the order with Worldline goes through here.
+     *
+     * @param PaymentDetailsResponse|PaymentResponse $paymentResponse
+     *
+     * @throws Exception
+     */
+    private function moveToProcessingIfSettled(WlopWcOrder $wlopWcOrder, $paymentResponse) : void
+    {
+        $order = $wlopWcOrder->order();
+        $paymentOutput = $paymentResponse->getPaymentOutput();
+        $settlement = $this->settlementValidator->validate($order, $this->settlementDetails($paymentResponse));
+        if (!$settlement->isSettled()) {
+            $this->holdForSettlementReview($wlopWcOrder, $settlement, $paymentOutput);
+            return;
+        }
+        if ($order->get_meta(OrderMetaKeys::SETTLEMENT_SHORTFALL) !== '') {
+            $order->delete_meta_data(OrderMetaKeys::SETTLEMENT_SHORTFALL);
+        }
+        $order->set_status('processing');
+        $this->announceStatusChange($wlopWcOrder, $paymentOutput);
+    }
+    /**
+     * The captured amount is only in the operations of the payment details. The
+     * payment of a hosted checkout, as the return page gets it, has none, so the
+     * details are retrieved for it; when that fails the order is left as it is.
+     *
+     * @param PaymentDetailsResponse|PaymentResponse $paymentResponse
+     *
+     * @throws Exception
+     */
+    private function settlementDetails($paymentResponse) : PaymentDetailsResponse
+    {
+        if ($paymentResponse instanceof PaymentDetailsResponse) {
+            return $paymentResponse;
+        }
+        return $this->apiClient->payments()->getPaymentDetails($this->basePaymentId((string) $paymentResponse->getId()));
+    }
+    /**
+     * On-hold rather than pending: a pending order still needs payment, so the
+     * shopper could pay it a second time on the pay-for-order page.
+     */
+    private function holdForSettlementReview(WlopWcOrder $wlopWcOrder, PaymentSettlement $settlement, ?PaymentOutput $paymentOutput) : void
+    {
+        $order = $wlopWcOrder->order();
+        $alreadyHeld = $order->get_status() === 'on-hold';
+        if ($alreadyHeld && $order->get_meta(OrderMetaKeys::SETTLEMENT_SHORTFALL) === 'yes') {
+            return;
+        }
+        $order->update_meta_data(OrderMetaKeys::SETTLEMENT_SHORTFALL, 'yes');
+        $wlopWcOrder->addWorldlineOrderNote($this->settlementShortfallNote($settlement));
+        \do_action('wlop.payment_settlement_failed', ['wcOrderId' => $order->get_id(), 'outcome' => $settlement->outcome(), 'paymentCents' => $settlement->paymentCents(), 'orderCents' => $settlement->orderCents(), 'paymentCurrency' => $settlement->paymentCurrency(), 'orderCurrency' => $settlement->orderCurrency()]);
+        if ($alreadyHeld) {
+            return;
+        }
+        $order->set_status('on-hold');
+        $this->announceStatusChange($wlopWcOrder, $paymentOutput);
+    }
+    private function settlementShortfallNote(PaymentSettlement $settlement) : string
+    {
+        if ($settlement->outcome() === PaymentSettlement::CURRENCY_MISMATCH) {
+            return (string) \sprintf(
+                /* translators: 1: payment currency code, 2: order currency code */
+                \__('The payment is in %1$s, but the order is in %2$s, so the order was not marked as paid. Review the payment before fulfilling the order.', 'worldline-for-woocommerce'),
+                $settlement->paymentCurrency(),
+                $settlement->orderCurrency()
+            );
+        }
+        return (string) \sprintf(
+            /* translators: 1: paid amount, 2: order total */
+            \__('The payment of %1$s does not cover the order total of %2$s, so the order was not marked as paid. Review the payment before fulfilling the order.', 'worldline-for-woocommerce'),
+            $this->formatCents($settlement->paymentCents(), $settlement->paymentCurrency()),
+            $this->formatCents($settlement->orderCents(), $settlement->orderCurrency())
+        );
+    }
+    private function formatCents(int $cents, string $currency) : string
+    {
+        return (string) \wc_price($this->moneyAmountConverter->centValueToDecimalValue($cents, $currency), ['currency' => $currency]);
+    }
+    private function announceStatusChange(WlopWcOrder $wlopWcOrder, ?PaymentOutput $paymentOutput) : void
+    {
         \do_action('wlop.wc_order_status_updated', ['wcOrderId' => $wlopWcOrder->order()->get_id(), 'wcOrder' => $wlopWcOrder->order(), 'status' => $wlopWcOrder->order()->get_status(), 'statusCode' => $wlopWcOrder->statusCode(), 'paymentOutput' => $paymentOutput]);
     }
     // phpcs:disable Generic.Metrics.CyclomaticComplexity.TooHigh

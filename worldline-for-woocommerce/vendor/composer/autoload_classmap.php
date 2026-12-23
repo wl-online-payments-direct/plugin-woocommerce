@@ -875,6 +875,8 @@ return array(
     'Worldline\\Vendor\\Worldline\\WorldlineForWoocommerce\\WorldlinePaymentGateway\\Payment\\OrderInitTrait' => $baseDir . '/modules/worldline/worldline-payment-gateway/src/Payment/OrderInitTrait.php',
     'Worldline\\Vendor\\Worldline\\WorldlineForWoocommerce\\WorldlinePaymentGateway\\Payment\\PaymentCaptureValidator' => $baseDir . '/modules/worldline/worldline-payment-gateway/src/Payment/PaymentCaptureValidator.php',
     'Worldline\\Vendor\\Worldline\\WorldlineForWoocommerce\\WorldlinePaymentGateway\\Payment\\PaymentMismatchValidator' => $baseDir . '/modules/worldline/worldline-payment-gateway/src/Payment/PaymentMismatchValidator.php',
+    'Worldline\\Vendor\\Worldline\\WorldlineForWoocommerce\\WorldlinePaymentGateway\\Payment\\PaymentSettlement' => $baseDir . '/modules/worldline/worldline-payment-gateway/src/Payment/PaymentSettlement.php',
+    'Worldline\\Vendor\\Worldline\\WorldlineForWoocommerce\\WorldlinePaymentGateway\\Payment\\PaymentSettlementValidator' => $baseDir . '/modules/worldline/worldline-payment-gateway/src/Payment/PaymentSettlementValidator.php',
     'Worldline\\Vendor\\Worldline\\WorldlineForWoocommerce\\WorldlinePaymentGateway\\Payment\\ThreeDSecureFactory' => $baseDir . '/modules/worldline/worldline-payment-gateway/src/Payment/ThreeDSecureFactory.php',
     'Worldline\\Vendor\\Worldline\\WorldlineForWoocommerce\\WorldlinePaymentGateway\\Refund\\RefundProcessor' => $baseDir . '/modules/worldline/worldline-payment-gateway/src/Refund/RefundProcessor.php',
     'Worldline\\Vendor\\Worldline\\WorldlineForWoocommerce\\WorldlinePaymentGateway\\Refund\\RefundValidator' => $baseDir . '/modules/worldline/worldline-payment-gateway/src/Refund/RefundValidator.php',

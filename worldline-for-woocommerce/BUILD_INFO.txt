@@ -1,1 +1,1 @@
-Built from Worldline-Plugins/plugin-woocomerce-PRE-RELEASE@v2.5.35 on Wed Dec 16 11:32:32 UTC 2026
+Built from Worldline-Plugins/plugin-woocomerce-PRE-RELEASE@v2.5.36 on Wed Dec 23 12:05:04 UTC 2026

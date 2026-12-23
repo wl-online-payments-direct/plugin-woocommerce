@@ -37,7 +37,16 @@ class WebhookReceivedHandler implements WebhookHandlerInterface
          * the updater does that only after the API has confirmed that the payment
          * belongs to this order, and throws otherwise.
          */
-        $this->orderUpdater->update($wlopWcOrder, 0.0, $candidateTransactionId);
+        $updated = $this->orderUpdater->update($wlopWcOrder, OrderUpdater::WEBHOOK_LOCK_WAIT_SECONDS, $candidateTransactionId);
+        if ($updated) {
+            return;
+        }
+        /*
+         * A skipped update must fail the handler: otherwise the executor marks the
+         * webhook as processed and a redelivery of it is ignored, although nothing
+         * of it reached the order.
+         */
+        throw new Exception("Could not acquire the order lock, order not updated. Webhook: {$webhook->id}");
     }
     /**
      * Whether this webhook's payment id should become the order's transaction id.

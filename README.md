@@ -134,6 +134,9 @@ If that doesn’t solve the problem, create a thread on the [support forums](htt
 
 ## Changelog
 
+### 2.5.36 - 2026-12-21
+* Fixed: Orders are marked as paid only after the amount captured at Worldline covers the order total
+
 ### 2.5.35 - 2026-12-14
 * Fixed: Webhook notifications are rejected when the webhook ID or secret key is not configured
 * Fixed: Captured payments are verified through the API before the order is marked as paid

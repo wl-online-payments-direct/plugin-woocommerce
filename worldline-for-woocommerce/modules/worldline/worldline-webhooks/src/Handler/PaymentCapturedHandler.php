@@ -6,24 +6,30 @@ namespace Worldline\Vendor\Worldline\WorldlineForWoocommerce\Webhooks\Handler;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\Webhooks\Helper\WebhookHelper;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\Helper\MoneyAmountConverter;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\OrderUpdater;
+use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\Payment\PaymentSettlement;
+use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\Payment\PaymentSettlementValidator;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\WlopWcOrder;
-use Worldline\Vendor\OnlinePayments\Sdk\Domain\PaymentOutput;
+use Worldline\Vendor\OnlinePayments\Sdk\Domain\PaymentDetailsResponse;
 use Worldline\Vendor\OnlinePayments\Sdk\Domain\WebhooksEvent;
 use Worldline\Vendor\OnlinePayments\Sdk\Merchant\MerchantClientInterface;
 class PaymentCapturedHandler implements WebhookHandlerInterface
 {
     /**
-     * Worldline status code of a captured payment.
+     * Worldline status codes of a payment that can still be paid in full: an
+     * authorisation open for (further) captures (5, 56), or a split payment
+     * whose voucher part is captured while the shopper pays the rest (55).
      */
-    private const STATUS_CODE_CAPTURED = 9;
+    private const OPEN_AUTHORIZATION_STATUS_CODES = [5, 55, 56];
     private MoneyAmountConverter $moneyAmountConverter;
     private OrderUpdater $orderUpdater;
     private MerchantClientInterface $apiClient;
-    public function __construct(MoneyAmountConverter $moneyAmountConverter, OrderUpdater $orderUpdater, MerchantClientInterface $apiClient)
+    private PaymentSettlementValidator $settlementValidator;
+    public function __construct(MoneyAmountConverter $moneyAmountConverter, OrderUpdater $orderUpdater, MerchantClientInterface $apiClient, PaymentSettlementValidator $settlementValidator)
     {
         $this->moneyAmountConverter = $moneyAmountConverter;
         $this->orderUpdater = $orderUpdater;
         $this->apiClient = $apiClient;
+        $this->settlementValidator = $settlementValidator;
     }
     public function accepts(WebhooksEvent $webhook) : bool
     {
@@ -42,7 +48,7 @@ class PaymentCapturedHandler implements WebhookHandlerInterface
          * The webhook only notifies about the capture, it is not a proof of it.
          * Done before taking the order lock to keep the API call out of it.
          */
-        $this->assertCaptureConfirmedByApi($webhook, $wlopWcOrder);
+        $paymentDetails = $this->assertCaptureConfirmedByApi($webhook, $wlopWcOrder);
         /*
          * The per-order lock, which is a different lock from the webhook one this
          * handler already runs under - separate namespaces, on purpose. The
@@ -58,7 +64,7 @@ class PaymentCapturedHandler implements WebhookHandlerInterface
          * database rather than against the snapshot loaded earlier in this
          * request.
          */
-        $handled = $this->orderUpdater->lockOrder($wlopWcOrder, function () use($webhook, $wlopWcOrder, $capturedAmount) : void {
+        $handled = $this->orderUpdater->lockOrder($wlopWcOrder, function () use($webhook, $wlopWcOrder, $capturedAmount, $paymentDetails) : void {
             $order = $wlopWcOrder->order();
             /**
              * Explicit guard, not relying on WooCommerce core to no-op a
@@ -69,6 +75,16 @@ class PaymentCapturedHandler implements WebhookHandlerInterface
              * hook).
              */
             if ($order->get_status() === 'completed') {
+                return;
+            }
+            /*
+             * Checked here, under the lock and against the order as re-read by
+             * lockOrder(), so an order total changed after the payment was made
+             * is what the payment is measured against.
+             */
+            $settlement = $this->settlementValidator->validate($order, $paymentDetails);
+            if (!$settlement->isSettled()) {
+                $this->reportUnsettledCapture($settlement, $paymentDetails, $wlopWcOrder, (string) $webhook->id);
                 return;
             }
             $wlopWcOrder->addWorldlineOrderNote(\sprintf(
@@ -100,7 +116,7 @@ class PaymentCapturedHandler implements WebhookHandlerInterface
      *
      * @throws \Exception
      */
-    private function assertCaptureConfirmedByApi(WebhooksEvent $webhook, WlopWcOrder $wlopWcOrder) : void
+    private function assertCaptureConfirmedByApi(WebhooksEvent $webhook, WlopWcOrder $wlopWcOrder) : PaymentDetailsResponse
     {
         $paymentId = (string) WebhookHelper::transactionId($webhook);
         if ($paymentId === '') {
@@ -121,54 +137,25 @@ class PaymentCapturedHandler implements WebhookHandlerInterface
         if ($merchantReference !== $orderId) {
             throw new \Exception(\sprintf("Payment %s belongs to merchant reference '%s', not to WC order %s, capture not applied. Webhook: %s", $paymentId, $merchantReference, $orderId, $webhook->id));
         }
-        $this->assertPaymentCoversOrder($paymentId, $paymentOutput, $wlopWcOrder, (string) $webhook->id);
+        /*
+         * Whether, and how much of, the payment is captured is decided by the
+         * settlement check under the order lock, from the captured operations:
+         * the payment's status and acquiredAmount do not say it, acquiredAmount
+         * already holds the authorised amount before anything is captured.
+         */
+        return $paymentDetails;
+    }
+    /**
+     * A capture that does not settle the order leaves it unpaid, but it is not a
+     * handler error: while the authorisation is open the rest can still be
+     * captured, and a closed one below the order total is for the merchant to
+     * review, which OrderUpdater has already put on hold with a note.
+     */
+    private function reportUnsettledCapture(PaymentSettlement $settlement, PaymentDetailsResponse $paymentDetails, WlopWcOrder $wlopWcOrder, string $webhookId) : void
+    {
         $statusOutput = $paymentDetails->getStatusOutput();
-        $statusCode = $statusOutput ? $statusOutput->getStatusCode() : null;
-        $acquiredAmount = $paymentOutput->getAcquiredAmount();
-        $isCaptured = $statusCode === self::STATUS_CODE_CAPTURED || $acquiredAmount !== null && (int) $acquiredAmount->getAmount() > 0;
-        if (!$isCaptured) {
-            throw new \Exception(\sprintf('Payment %s is not captured according to the API (status code %s), capture not applied. Webhook: %s', $paymentId, $statusCode ?? 'unknown', $webhook->id));
-        }
-    }
-    /**
-     * The payment must be in the order's currency and its amount must cover the
-     * order total.
-     *
-     * The payment's amountOfMoney does not include a credit card surcharge, while
-     * the order total does once the surcharge has been added to it as a fee, so
-     * the surcharge is added to the payment amount - but only when the payment
-     * has one.
-     *
-     * @throws \Exception
-     */
-    private function assertPaymentCoversOrder(string $paymentId, PaymentOutput $paymentOutput, WlopWcOrder $wlopWcOrder, string $webhookId) : void
-    {
-        $order = $wlopWcOrder->order();
-        $orderCurrency = (string) $order->get_currency();
-        $paymentAmount = $paymentOutput->getAmountOfMoney();
-        $paymentCurrency = $paymentAmount ? (string) $paymentAmount->getCurrencyCode() : '';
-        if ($paymentAmount === null || $paymentCurrency !== $orderCurrency) {
-            throw new \Exception(\sprintf("Payment %s is in currency '%s', WC order %s in '%s', capture not applied. Webhook: %s", $paymentId, $paymentCurrency, (string) $order->get_id(), $orderCurrency, $webhookId));
-        }
-        $orderTotal = $this->moneyAmountConverter->decimalValueToCentValue((float) $order->get_total(), $orderCurrency);
-        $paymentTotal = (int) $paymentAmount->getAmount() + $this->surchargeAmount($paymentOutput, $paymentCurrency);
-        if ($paymentTotal < $orderTotal) {
-            throw new \Exception(\sprintf('Payment %s amount %d is lower than WC order %s total %d, capture not applied. Webhook: %s', $paymentId, $paymentTotal, (string) $order->get_id(), $orderTotal, $webhookId));
-        }
-    }
-    /**
-     * The credit card surcharge of the payment in cents, 0 when there is none.
-     */
-    private function surchargeAmount(PaymentOutput $paymentOutput, string $paymentCurrency) : int
-    {
-        $surchargeOutput = $paymentOutput->getSurchargeSpecificOutput();
-        if ($surchargeOutput === null) {
-            return 0;
-        }
-        $surchargeAmount = $surchargeOutput->getSurchargeAmount();
-        if ($surchargeAmount === null || (string) $surchargeAmount->getCurrencyCode() !== $paymentCurrency) {
-            return 0;
-        }
-        return \max(0, (int) $surchargeAmount->getAmount());
+        $statusCode = $statusOutput ? (int) $statusOutput->getStatusCode() : null;
+        $authorizationOpen = \in_array($statusCode, self::OPEN_AUTHORIZATION_STATUS_CODES, \true);
+        \do_action($authorizationOpen ? 'wlop.partial_capture_pending' : 'wlop.capture_shortfall', ['wcOrderId' => $wlopWcOrder->order()->get_id(), 'webhookId' => $webhookId, 'outcome' => $settlement->outcome(), 'captured' => $this->moneyAmountConverter->centValueToDecimalValue($settlement->paymentCents(), $settlement->paymentCurrency()), 'total' => $this->moneyAmountConverter->centValueToDecimalValue($settlement->orderCents(), $settlement->orderCurrency()), 'paymentCurrency' => $settlement->paymentCurrency(), 'orderCurrency' => $settlement->orderCurrency()]);
     }
 }
