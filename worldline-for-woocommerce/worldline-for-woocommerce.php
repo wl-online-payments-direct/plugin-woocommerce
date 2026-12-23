@@ -3,8 +3,8 @@
 /**
  * Plugin Name: Worldline Global Online Pay for WooCommerce
  * Description: Worldline Global Online Pay for WooCommerce.
- * Version:     2.5.36
- * SHA:        d14e4e7
+ * Version:     2.5.37
+ * SHA:        7ad932a
  * Requires at least: 6.3
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce

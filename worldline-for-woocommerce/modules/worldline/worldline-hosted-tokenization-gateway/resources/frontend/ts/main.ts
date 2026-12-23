@@ -18,25 +18,29 @@ addEventListener( 'DOMContentLoaded', () => {
 		'.payment_method_worldline-hosted-tokenization input.woocommerce-SavedPaymentMethods-tokenInput';
 	const orderSummaryTableSelector =
 		'.shop_table.woocommerce-checkout-review-order-table';
-	let originalOrderSummaryTableHTML = '';
+	const orderTotalAmountSelector =
+		'.order-total .woocommerce-Price-amount bdi';
 
-	const storeOriginalOrderSummaryTable = () => {
-		const orderSummaryTable = document.querySelector(
-			orderSummaryTableSelector
+	// Undo only the plugin's own changes: rewriting the whole table would also
+	// copy back a BlockUI overlay that WooCommerce is still fading out.
+	const removeSurchargeFromOrderSummaryTable = () => {
+		const surchargeRow = document.querySelector(
+			orderSummaryTableSelector + ' .wlop-order-surcharge'
 		);
-		if ( orderSummaryTable ) {
-			originalOrderSummaryTableHTML = orderSummaryTable.innerHTML;
-		}
-	};
-
-	const restoreOriginalOrderSummaryTable = () => {
-		if ( ! originalOrderSummaryTableHTML ) {
+		if ( ! surchargeRow ) {
 			return;
 		}
-		const table = document.querySelector( orderSummaryTableSelector );
-		if ( table ) {
-			table.innerHTML = originalOrderSummaryTableHTML;
+		surchargeRow.remove();
+
+		const totalEl = document.querySelector< HTMLElement >(
+			orderSummaryTableSelector + ' ' + orderTotalAmountSelector
+		);
+		const originalTotal = totalEl?.dataset.wlopOriginalTotal;
+		if ( ! totalEl || originalTotal === undefined ) {
+			return;
 		}
+		totalEl.innerHTML = originalTotal;
+		delete totalEl.dataset.wlopOriginalTotal;
 	};
 
 	const applySurchargeToOrderSummaryTable = ( surcharge: number ) => {
@@ -56,7 +60,6 @@ addEventListener( 'DOMContentLoaded', () => {
 			WlopHtConfig.total / WlopHtConfig.currency.centFactor;
 		const newTotalValue = baseTotalValue + surchargeValue;
 		const currencyFactory = CurrencyFactory( WlopHtConfig.currency );
-		const formattedNewTotal = currencyFactory.formatAmount( newTotalValue );
 		const formattedSurcharge =
 			currencyFactory.formatAmount( surchargeValue );
 
@@ -87,12 +90,18 @@ addEventListener( 'DOMContentLoaded', () => {
 			}
 		}
 
-		const totalEl = tfoot.querySelector(
-			'.order-total .woocommerce-Price-amount bdi'
+		const totalEl = tfoot.querySelector< HTMLElement >(
+			orderTotalAmountSelector
 		);
-		if ( totalEl ) {
-			totalEl.textContent = formattedNewTotal;
+		if ( ! totalEl ) {
+			return;
 		}
+		// WooCommerce keeps the table when the refreshed HTML is identical, so
+		// the total may already include the surcharge: keep the first value.
+		if ( totalEl.dataset.wlopOriginalTotal === undefined ) {
+			totalEl.dataset.wlopOriginalTotal = totalEl.innerHTML;
+		}
+		totalEl.textContent = currencyFactory.formatAmount( newTotalValue );
 	};
 
 	const iframeWrapper = (): HTMLElement | null => {
@@ -146,7 +155,7 @@ addEventListener( 'DOMContentLoaded', () => {
 		return;
 	}
 
-	const updateVisibility = () => {
+	const updateVisibility = ( applySurcharge = true ) => {
 		const wrapper = iframeWrapper();
 		if ( ! wrapper ) {
 			return;
@@ -157,10 +166,13 @@ addEventListener( 'DOMContentLoaded', () => {
 		setVisible( wrapper, isHTGateway );
 
 		if ( ! isHTGateway ) {
-			restoreOriginalOrderSummaryTable();
-		} else if ( lastSurchargeAmount > 0 ) {
-			applySurchargeToOrderSummaryTable( lastSurchargeAmount );
+			removeSurchargeFromOrderSummaryTable();
+			return;
 		}
+		if ( ! applySurcharge || lastSurchargeAmount <= 0 ) {
+			return;
+		}
+		applySurchargeToOrderSummaryTable( lastSurchargeAmount );
 	};
 
 	const updateAmount = () => {
@@ -184,7 +196,7 @@ addEventListener( 'DOMContentLoaded', () => {
 
 		if ( surcharge <= 0 ) {
 			element.innerHTML = '';
-			restoreOriginalOrderSummaryTable();
+			removeSurchargeFromOrderSummaryTable();
 			return;
 		}
 
@@ -204,7 +216,20 @@ addEventListener( 'DOMContentLoaded', () => {
 		if ( getCurrentPaymentMethod() === WlopHtConfig.gateway.id ) {
 			applySurchargeToOrderSummaryTable( surcharge );
 		} else {
-			restoreOriginalOrderSummaryTable();
+			removeSurchargeFromOrderSummaryTable();
+		}
+	};
+
+	// A surcharge is reported for the card entered in the fields and for the
+	// amount at that time; once the fields are rendered again, neither applies.
+	const resetSurcharge = () => {
+		lastSurchargeAmount = 0;
+		removeSurchargeFromOrderSummaryTable();
+		const note = WlopHtConfig.surcharge
+			? document.getElementById( WlopHtConfig.surcharge.wrapper.id )
+			: null;
+		if ( note ) {
+			note.innerHTML = '';
 		}
 	};
 
@@ -233,6 +258,8 @@ addEventListener( 'DOMContentLoaded', () => {
 				// ignore
 			}
 		}
+
+		resetSurcharge();
 
 		await tokenizer.initialize();
 
@@ -395,20 +422,24 @@ addEventListener( 'DOMContentLoaded', () => {
 	initIframe();
 
 	jQuery( document.body ).on( 'updated_checkout', async () => {
-		storeOriginalOrderSummaryTable();
 		await reloadConfig( true );
 
 		await initIframe();
 
 		updateAmount();
+
+		updateVisibility();
 	} );
 
-	jQuery( document.body ).on(
-		'updated_checkout payment_method_selected',
-		() => {
-			updateVisibility();
-		}
-	);
+	// Until reloadConfig() resolves, WlopHtConfig.total is still the previous
+	// order total, so the surcharge is only hidden here and reapplied above.
+	jQuery( document.body ).on( 'updated_checkout', () => {
+		updateVisibility( false );
+	} );
+
+	jQuery( document.body ).on( 'payment_method_selected', () => {
+		updateVisibility();
+	} );
 
 	jQuery( document.body ).on( 'checkout_error', async () => {
 		if ( getCurrentPaymentMethod() !== WlopHtConfig.gateway.id ) {
