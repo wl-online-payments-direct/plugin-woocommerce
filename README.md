@@ -134,6 +134,11 @@ If that doesn’t solve the problem, create a thread on the [support forums](htt
 
 ## Changelog
 
+### 2.5.38 - 2026-12-24
+* Fixed: Webhooks for an abandoned or replaced payment no longer change an order that is already paid
+* Fixed: Webhooks no longer overwrite the transaction ID of an order paid with another payment
+* Added: Order note that warns about a possible double charge when a Worldline payment goes through for an order paid with another payment method
+
 ### 2.5.37 - 2026-12-22
 * Fixed: Loading overlay no longer stays over the order summary on the classic checkout after the checkout updates
 * Fixed: The card surcharge and order total shown at checkout are updated when the order total changes, for example after a shipping change

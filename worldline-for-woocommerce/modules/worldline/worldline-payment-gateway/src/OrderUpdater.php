@@ -146,6 +146,13 @@ class OrderUpdater
     public function update(WlopWcOrder $wlopWcOrder, float $waitSeconds = 0.0, ?string $candidateTransactionId = null) : bool
     {
         return $this->lockOrder($wlopWcOrder, function () use($wlopWcOrder, $candidateTransactionId) : void {
+            if ($this->paidWithOtherGateway($wlopWcOrder)) {
+                return;
+            }
+            if ($candidateTransactionId !== null && $wlopWcOrder->isLockedToOtherPayment($candidateTransactionId)) {
+                \do_action('wlop.order_update_ignored_locked_payment', ['wcOrderId' => $wlopWcOrder->order()->get_id(), 'id' => $candidateTransactionId, 'lockedId' => $wlopWcOrder->lockedPaymentId()]);
+                $candidateTransactionId = null;
+            }
             $paymentDetails = $this->refreshWlopData($wlopWcOrder, $candidateTransactionId);
             if ($paymentDetails) {
                 $this->addSurchargeIfPossible($wlopWcOrder, $paymentDetails->getPaymentOutput());
@@ -153,6 +160,7 @@ class OrderUpdater
                 $this->checkExemptionInfo($wlopWcOrder, $paymentDetails->getPaymentOutput(), $paymentDetails->getStatusOutput());
                 $this->updateOrderDetailsMeta($wlopWcOrder, $paymentDetails);
                 $this->rebuildPaymentsFromOperations($wlopWcOrder, $paymentDetails);
+                $this->lockIfFullyPaid($wlopWcOrder, $paymentDetails);
                 $wlopWcOrder->order()->save();
             }
         }, $waitSeconds);
@@ -164,14 +172,57 @@ class OrderUpdater
     public function updateFromResponse(WlopWcOrder $wlopWcOrder, PaymentResponse $paymentResponse, float $waitSeconds = 0.0) : bool
     {
         return $this->lockOrder($wlopWcOrder, function () use($wlopWcOrder, $paymentResponse) : void {
+            if ($this->paidWithOtherGateway($wlopWcOrder)) {
+                return;
+            }
+            $paymentId = (string) $paymentResponse->getId();
+            if ($wlopWcOrder->isLockedToOtherPayment($paymentId)) {
+                \do_action('wlop.order_update_ignored_locked_payment', ['wcOrderId' => $wlopWcOrder->order()->get_id(), 'id' => $paymentId, 'lockedId' => $wlopWcOrder->lockedPaymentId()]);
+                return;
+            }
             $this->updateStatusMeta($wlopWcOrder, $paymentResponse->getStatusOutput());
             $this->addSurchargeIfPossible($wlopWcOrder, $paymentResponse->getPaymentOutput());
             $this->adjustWcStatus($wlopWcOrder, $paymentResponse);
             $this->checkExemptionInfo($wlopWcOrder, $paymentResponse->getPaymentOutput(), $paymentResponse->getStatusOutput());
             $this->updateOrderDetailsMeta($wlopWcOrder, $paymentResponse);
             $this->rebuildPaymentsFromOperations($wlopWcOrder, $paymentResponse);
+            $this->lockIfFullyPaid($wlopWcOrder, $paymentResponse);
             $wlopWcOrder->order()->save();
         }, $waitSeconds);
+    }
+    private function lockIfFullyPaid(WlopWcOrder $wlopWcOrder, $response) : void
+    {
+        $transactionId = $wlopWcOrder->transactionId();
+        $paymentId = (string) $response->getId();
+        if ($transactionId === '' || $paymentId === '' || !WlopWcOrder::samePayment($transactionId, $paymentId)) {
+            return;
+        }
+        $statusOutput = $response->getStatusOutput();
+        if (!$statusOutput || !\in_array((int) $statusOutput->getStatusCode(), WlopWcOrder::PAID_STATUS_CODES, \true)) {
+            return;
+        }
+        $paymentOutput = $response->getPaymentOutput();
+        if (!$paymentOutput instanceof PaymentOutput || !$this->isFullAmountAcquired($paymentOutput)) {
+            return;
+        }
+        $wlopWcOrder->lockToPayment($transactionId);
+    }
+    private function isFullAmountAcquired(PaymentOutput $paymentOutput) : bool
+    {
+        $amountOfMoney = $paymentOutput->getAmountOfMoney();
+        $acquiredAmount = $paymentOutput->getAcquiredAmount();
+        if (!$amountOfMoney || !$acquiredAmount) {
+            return \true;
+        }
+        return (int) $acquiredAmount->getAmount() >= (int) $amountOfMoney->getAmount();
+    }
+    private function paidWithOtherGateway(WlopWcOrder $wlopWcOrder) : bool
+    {
+        if ($wlopWcOrder->isWorldlinePayment()) {
+            return \false;
+        }
+        \do_action('wlop.order_update_ignored_other_gateway', ['wcOrderId' => $wlopWcOrder->order()->get_id(), 'paymentMethod' => $wlopWcOrder->order()->get_payment_method()]);
+        return \true;
     }
     /**
      * Rebuilds the per-tender list from PaymentDetailsResponse->getOperations().
@@ -427,7 +478,11 @@ class OrderUpdater
             return null;
         }
         $hostedCheckout = $this->apiClient->hostedCheckout()->getHostedCheckout($hostedCheckoutId);
-        return $hostedCheckout->getCreatedPaymentOutput()->getPayment();
+        $createdPaymentOutput = $hostedCheckout->getCreatedPaymentOutput();
+        if (!$createdPaymentOutput) {
+            return null;
+        }
+        return $createdPaymentOutput->getPayment();
     }
     protected function checkExemptionInfo(WlopWcOrder $wlopWcOrder, PaymentOutput $paymentOutput, PaymentStatusOutput $statusOutput) : void
     {

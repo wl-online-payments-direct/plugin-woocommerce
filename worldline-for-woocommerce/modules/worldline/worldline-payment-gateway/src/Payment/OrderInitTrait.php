@@ -29,6 +29,8 @@ trait OrderInitTrait
          */
         $wcOrder->update_meta_data(OrderMetaKeys::TRANSACTION_STATUS_CODE, '-1');
         $wcOrder->update_meta_data(OrderMetaKeys::TRANSACTION_ID, '');
+        $wcOrder->update_meta_data(OrderMetaKeys::HOSTED_CHECKOUT_ID, '');
+        $wcOrder->update_meta_data(OrderMetaKeys::LOCKED_PAYMENT_ID, '');
         $wcOrder->update_meta_data(OrderMetaKeys::CREATION_TIME, (string) \time());
         $wcOrder->update_meta_data(OrderMetaKeys::THREE_D_SECURE_APPLIED_EXEMPTION, '');
         $wcOrder->update_meta_data(OrderMetaKeys::THREE_D_SECURE_LIABILITY, '');

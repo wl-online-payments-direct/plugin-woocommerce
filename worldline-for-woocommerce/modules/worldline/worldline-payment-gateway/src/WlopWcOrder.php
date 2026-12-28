@@ -4,10 +4,12 @@ declare (strict_types=1);
 // phpcs:disable Worldline.CodeQuality.NoAccessors.NoSetter
 namespace Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway;
 
+use Worldline\Vendor\Worldline\WorldlineForWoocommerce\Webhooks\Helper\WebhookHelper;
 use Worldline\Vendor\Worldline\WorldlineForWoocommerce\WorldlinePaymentGateway\Helper\MoneyAmountConverter;
 use WC_Order;
 class WlopWcOrder
 {
+    public const PAID_STATUS_CODES = [5, 52, 56, 91, 92, 99, 9];
     protected WC_Order $order;
     public function __construct(WC_Order $wcOrder)
     {
@@ -48,11 +50,55 @@ class WlopWcOrder
         $dataStore->read($this->order);
         $this->order->read_meta_data(\true);
     }
+    public function isWorldlinePayment() : bool
+    {
+        return \in_array($this->order->get_payment_method(), GatewayIds::ALL, \true);
+    }
+    public static function samePayment(string $firstPaymentId, string $secondPaymentId) : bool
+    {
+        return WebhookHelper::cleanupId($firstPaymentId) === WebhookHelper::cleanupId($secondPaymentId);
+    }
+    public function lockedPaymentId() : string
+    {
+        return (string) $this->order->get_meta(OrderMetaKeys::LOCKED_PAYMENT_ID);
+    }
+    public function isLockedToOtherPayment(string $paymentId) : bool
+    {
+        $lockedPaymentId = $this->lockedPaymentId();
+        return $lockedPaymentId !== '' && !self::samePayment($lockedPaymentId, $paymentId);
+    }
+    public function lockToPayment(string $paymentId) : void
+    {
+        $paymentId = self::basePaymentId($paymentId);
+        if ($paymentId === '' || $paymentId === $this->lockedPaymentId()) {
+            return;
+        }
+        $this->order->update_meta_data(OrderMetaKeys::LOCKED_PAYMENT_ID, $paymentId);
+        \do_action('wlop.order_locked_to_payment', ['id' => $paymentId, 'wcOrderId' => $this->order->get_id()]);
+    }
+    public function hasCollectedFunds() : bool
+    {
+        return \in_array($this->statusCode(), self::PAID_STATUS_CODES, \true);
+    }
     public function setTransactionId(string $value) : void
     {
         $value = self::basePaymentId($value);
-        if ($value === $this->transactionId()) {
+        $currentValue = $this->transactionId();
+        if ($value === $currentValue) {
             return;
+        }
+        if ($this->isLockedToOtherPayment($value)) {
+            \do_action('wlop.transaction_id_change_refused', ['id' => $value, 'lockedId' => $this->lockedPaymentId(), 'wcOrderId' => $this->order->get_id()]);
+            return;
+        }
+        if ($currentValue !== '' && !self::samePayment($currentValue, $value) && $this->hasCollectedFunds()) {
+            $this->addWorldlineOrderNote(\sprintf(
+                /* translators: %1$s - new Worldline payment ID, %2$s - previous Worldline payment ID, %3$d - previous Worldline status code */
+                \__('The order is now linked to payment %1$s. The previous payment %2$s (status %3$d) may still hold funds. Check whether it needs a refund or cancellation.', 'worldline-for-woocommerce'),
+                $value,
+                $currentValue,
+                $this->statusCode()
+            ));
         }
         $this->order->update_meta_data(OrderMetaKeys::TRANSACTION_ID, $value);
         $this->order->set_transaction_id($value);

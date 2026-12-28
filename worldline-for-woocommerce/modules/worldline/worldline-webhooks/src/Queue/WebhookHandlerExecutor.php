@@ -67,9 +67,14 @@ class WebhookHandlerExecutor implements WebhookHandlerExecutorInterface
          */
         if (!\in_array($wlopWcOrder->order()->get_payment_method(), GatewayIds::ALL, \true)) {
             \do_action('wlop.webhook_order_not_worldline', \array_merge($eventData, ['paymentMethod' => $wlopWcOrder->order()->get_payment_method()]));
+            $this->warnAboutPossibleDoubleCharge($webhook, $wlopWcOrder);
             return;
         }
         if ($this->webhookProcessed($wlopWcOrder, $webhook)) {
+            return;
+        }
+        if ($this->belongsToOtherPayment($webhook, $wlopWcOrder)) {
+            $this->ignoreOtherPaymentWebhook($webhook, $wlopWcOrder, $ref);
             return;
         }
         \do_action('wlop.webhook_handling_start', $eventData);
@@ -100,6 +105,67 @@ class WebhookHandlerExecutor implements WebhookHandlerExecutorInterface
         }
         $this->addProcessedWebhook($wlopWcOrder, $webhook);
         \do_action('wlop.webhook_handling_end', $eventData);
+    }
+    private function belongsToOtherPayment(WebhooksEvent $webhook, WlopWcOrder $wlopWcOrder) : bool
+    {
+        if (\strpos((string) $webhook->type, 'payment.') !== 0) {
+            return \false;
+        }
+        $transactionId = WebhookHelper::transactionId($webhook);
+        if ($transactionId === null || $transactionId === '') {
+            return \false;
+        }
+        return $wlopWcOrder->isLockedToOtherPayment($transactionId);
+    }
+    private function ignoreOtherPaymentWebhook(WebhooksEvent $webhook, WlopWcOrder $wlopWcOrder, string $ref) : void
+    {
+        $transactionId = (string) WebhookHelper::transactionId($webhook);
+        $statusCode = WebhookHelper::statusCode($webhook);
+        \do_action('wlop.webhook_ignored_locked_payment', ['id' => $webhook->id, 'type' => $webhook->type, 'ref' => $ref, 'transactionId' => $transactionId, 'statusCode' => $statusCode, 'lockedId' => $wlopWcOrder->lockedPaymentId()]);
+        if ($this->holdsFunds($webhook)) {
+            $wlopWcOrder->addWorldlineOrderNote(\sprintf(
+                /* translators: %1$s - other Worldline payment ID, %2$s - its Worldline status code, %3$s - Worldline payment ID the order is paid with */
+                \__('Payment %1$s (status %2$s) was reported for this order, but the order is already paid with payment %3$s, so it was not changed. Check whether the customer was charged twice.', 'worldline-for-woocommerce'),
+                $transactionId,
+                (string) $statusCode,
+                $wlopWcOrder->lockedPaymentId()
+            ));
+        }
+        $this->addProcessedWebhook($wlopWcOrder, $webhook);
+    }
+    /**
+     * The shopper opened the Worldline payment page, paid the order with another
+     * gateway, and the Worldline payment went through as well. The order stays as it
+     * is, but only the merchant can decide which of the payments to give back.
+     *
+     * The merchant reference is only an order number, which another shop on the same
+     * Worldline account can use too, so the note is added only to an order that a
+     * Worldline payment was really started for.
+     */
+    private function warnAboutPossibleDoubleCharge(WebhooksEvent $webhook, WlopWcOrder $wlopWcOrder) : void
+    {
+        $order = $wlopWcOrder->order();
+        if (!$this->holdsFunds($webhook) || (string) $order->get_meta(OrderMetaKeys::CREATION_TIME) === '' || $this->webhookProcessed($wlopWcOrder, $webhook)) {
+            return;
+        }
+        $wlopWcOrder->addWorldlineOrderNote(\sprintf(
+            /* translators: %1$s - Worldline payment ID, %2$s - its Worldline status code, %3$s - name of the payment method of the order */
+            \__('Payment %1$s (status %2$s) was reported for this order, but the payment method of the order is %3$s, so the order was not changed. Check whether the customer was charged twice.', 'worldline-for-woocommerce'),
+            (string) WebhookHelper::transactionId($webhook),
+            (string) WebhookHelper::statusCode($webhook),
+            $order->get_payment_method_title() ?: $order->get_payment_method()
+        ));
+        $this->addProcessedWebhook($wlopWcOrder, $webhook);
+    }
+    /**
+     * Whether the payment of the webhook is authorised or captured.
+     */
+    private function holdsFunds(WebhooksEvent $webhook) : bool
+    {
+        $payment = $webhook->getPayment();
+        $statusOutput = $payment ? $payment->getStatusOutput() : null;
+        $statusCategory = $statusOutput ? $statusOutput->getStatusCategory() : null;
+        return \in_array($statusCategory, ['PENDING_MERCHANT', 'COMPLETED'], \true);
     }
     protected function wlopWebhookId(WebhooksEvent $webhook) : string
     {
